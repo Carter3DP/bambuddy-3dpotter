@@ -3,6 +3,9 @@
 Tests the full request/response cycle for /api/v1/settings/virtual-printer endpoints.
 """
 
+import base64
+import json
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -416,6 +419,85 @@ class TestVirtualPrinterCaCertificateAPI:
         response = await async_client.get("/api/v1/virtual-printers/ca-certificate")
         # A 200 (not 422 from int-parsing "ca-certificate") proves route ordering.
         assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    @pytest.mark.parametrize(("platform", "filename"), [("windows", ".cmd"), ("unix", ".sh")])
+    async def test_installer_carries_this_instance_ca(self, async_client: AsyncClient, platform, filename):
+        ca = (await async_client.get("/api/v1/virtual-printers/ca-certificate")).json()
+
+        response = await async_client.get(f"/api/v1/virtual-printers/ca-certificate/installer/{platform}")
+
+        assert response.status_code == 200
+        result = response.json()
+        assert result["filename"].endswith(filename)
+        body = ca["pem"].strip().splitlines()[1]
+        assert body in result["content"]
+        assert ca["fingerprint_sha256"] in result["content"]
+        assert "__BAMBUDDY_" not in result["content"]
+        assert "PRIVATE KEY" not in result["content"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_installer_exports_only_authorized_access_codes(self, async_client, db_session, printer_factory):
+        from backend.app.models.virtual_printer import VirtualPrinter
+        from backend.tests.integration.test_printer_scope_1727 import _admin_token, _auth, _group, _user
+
+        physical = await printer_factory(access_code="proxy123")
+        db_session.add_all(
+            [
+                VirtualPrinter(name="Standalone", enabled=True, bind_ip="192.168.1.80", access_code="alone123"),
+                VirtualPrinter(
+                    name="Proxy",
+                    mode="proxy",
+                    enabled=True,
+                    bind_ip="192.168.1.81",
+                    target_printer_id=physical.id,
+                    access_code="ignored1",
+                ),
+                VirtualPrinter(name="Disabled", bind_ip="192.168.1.82", access_code="disabled"),
+            ]
+        )
+        await db_session.commit()
+        endpoint = "/api/v1/virtual-printers/ca-certificate/installer/windows"
+
+        def read_printers(response):
+            assert response.status_code == 200, response.text
+            assert "no-store" in response.headers["Cache-Control"]
+            content = response.json()["content"]
+            assignment = re.search(r"(?m)^\$PrinterData = '([A-Za-z0-9+/=]+)'", content)
+            assert assignment
+            return {printer["name"]: printer for printer in json.loads(base64.b64decode(assignment[1]))}
+
+        local_printers = read_printers(await async_client.get(endpoint))
+        assert set(local_printers) == {"Standalone", "Proxy"}
+        assert local_printers["Standalone"]["access_code"] == "alone123"
+        assert local_printers["Proxy"]["access_code"] == "proxy123"
+        assert local_printers["Proxy"]["serial"] == physical.serial_number
+
+        admin = await _admin_token(async_client)
+        assert read_printers(await async_client.get(endpoint, headers=_auth(admin))) == local_printers
+
+        readers = await _group(async_client, admin, "slicer_readers", permissions=["settings:read"])
+        viewer, _ = await _user(async_client, admin, "slicerviewer", [readers])
+        visible = read_printers(await async_client.get(endpoint, headers=_auth(viewer)))
+        assert set(visible) == set(local_printers)
+        assert all("access_code" not in printer for printer in visible.values())
+
+        restricted = await _group(
+            async_client, admin, "slicer_no_targets", permissions=["settings:read", "printers:update"], printer_ids=[]
+        )
+        operator, _ = await _user(async_client, admin, "sliceroperator", [restricted])
+        visible = read_printers(await async_client.get(endpoint, headers=_auth(operator)))
+        assert set(visible) == {"Standalone"}
+        assert "access_code" not in visible["Standalone"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_installer_for_an_unknown_platform_is_404(self, async_client: AsyncClient):
+        response = await async_client.get("/api/v1/virtual-printers/ca-certificate/installer/amiga")
+
+        assert response.status_code == 404
 
 
 class TestVirtualPrinterDiagnosticAPI:

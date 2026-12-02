@@ -65,3 +65,9 @@ In **Settings → General → File Manager**, set the trash folder name (default
 The trash retention field uses the shared number input and saves valid changes immediately, including changes made with its increment and decrement arrows.
 
 The configured trash folder may already contain files. Bambuddy stores each deleted file in a unique subfolder and expires only its tracked trash entries.
+
+## Virtual printer certificate installer
+
+In **Settings → Virtual Printer → Slicer certificate**, download the Windows or Linux / macOS script to add this Bambuddy instance’s certificate to Bambu Studio or OrcaSlicer. Run it on the slicer computer. Windows reapplies the certificate after updates via a scheduled task. On Linux and macOS, run the script again after a slicer update.
+
+The script can also add enabled virtual printers visible to the user. Automatic setup requires Bambu Studio 2.7.1 or newer, or OrcaSlicer 2.3.0 or newer. Open the slicer once, close it, then run the script. Bambuddy includes the access codes you have permission to export, and the script fills them in automatically. If a code is unavailable, the script asks for it. Keep your downloaded script private because it may contain access codes. The Windows scheduled task stores a certificate-only copy. On Linux and macOS, automatic setup also requires Python 3.
