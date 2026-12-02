@@ -8,6 +8,8 @@ Bambuddy: one for Windows (a ``.cmd`` that elevates itself and installs a task
 that re-checks after updates) and one for Linux and macOS.
 """
 
+import json
+from base64 import b64encode
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,14 +30,25 @@ class SlicerCertInstaller:
     content: str
 
 
-def build_slicer_cert_installer(platform: str, pem: str, fingerprint: str) -> SlicerCertInstaller:
+def build_slicer_cert_installer(
+    platform: str, pem: str, fingerprint: str, printers: list[dict[str, str]] | None = None
+) -> SlicerCertInstaller:
     """Return the script for ``platform`` with the CA in ``pem`` written into it.
 
     Raises ``KeyError`` for an unknown platform.
     """
     filename = _PLATFORMS[platform]
     template = (_TEMPLATES / filename).read_text(encoding="utf-8")
-    content = template.replace("__BAMBUDDY_CA_PEM__", pem.strip()).replace("__BAMBUDDY_CA_FINGERPRINT__", fingerprint)
+    # Keep printer names as data even when they contain shell syntax or quotes.
+    printer_data = b64encode(json.dumps(printers or []).encode()).decode("ascii")
+    content = (
+        template.replace("__BAMBUDDY_CA_PEM__", pem.strip())
+        .replace("__BAMBUDDY_CA_FINGERPRINT__", fingerprint)
+        .replace("__BAMBUDDY_SETUP_PRINTERS__", printer_data)
+    )
+    if platform == "unix":
+        registration = (_TEMPLATES / "register_printers.py").read_text(encoding="utf-8")
+        content = content.replace("__BAMBUDDY_REGISTER_PRINTERS__", registration.rstrip())
     if filename.endswith(".cmd"):
         # cmd.exe misreads a batch file with bare LF line ends.
         content = content.replace("\r\n", "\n").replace("\n", "\r\n")

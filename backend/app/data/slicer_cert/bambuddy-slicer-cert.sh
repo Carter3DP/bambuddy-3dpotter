@@ -210,6 +210,16 @@ EOF
 	else
 		echo "Done. The slicer uses the certificate the next time it starts."
 	fi
+	if [ -z "$TEST_ROOTS" ] && [ "__BAMBUDDY_SETUP_PRINTERS__" != "W10=" ]; then
+		if ! command -v python3 >/dev/null 2>&1; then
+			echo "Automatic printer setup requires Python 3. The certificate is installed."
+			return 0
+		fi
+		python3 - '__BAMBUDDY_SETUP_PRINTERS__' <<'BAMBUDDY_REGISTER_PRINTERS'
+__BAMBUDDY_REGISTER_PRINTERS__
+BAMBUDDY_REGISTER_PRINTERS
+		return $?
+	fi
 	return 0
 }
 

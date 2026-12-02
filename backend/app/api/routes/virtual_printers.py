@@ -1,5 +1,6 @@
 import logging
 import os
+from ipaddress import IPv4Address
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -330,14 +331,18 @@ async def get_ca_certificate(
 @router.get("/ca-certificate/installer/{platform}")
 async def get_ca_certificate_installer(
     platform: str,
+    db: AsyncSession = Depends(get_db, scope="function"),
     _: User | None = RequirePermissionIfAuthEnabled(Permission.SETTINGS_READ),
+    printer_scope: PrinterScope = RequestPrinterScope,
 ):
-    """Return a script that adds the CA to Bambu Studio and OrcaSlicer.
+    """Return a script that adds the CA and offers to add visible virtual printers.
 
     ``platform`` is ``windows`` (a .cmd) or ``unix`` (a .sh for Linux and
     macOS). The CA is written into the script, which then needs no access to
-    Bambuddy. Returns ``{"filename", "content"}``.
+    Bambuddy. The printer list includes connection details only. The script
+    prompts for access codes on the slicer computer.
     """
+    from backend.app.models.virtual_printer import VirtualPrinter
     from backend.app.services.virtual_printer import virtual_printer_manager
     from backend.app.services.virtual_printer.slicer_cert_installer import (
         INSTALLER_PLATFORMS,
@@ -351,7 +356,26 @@ async def get_ca_certificate_installer(
     except Exception as e:
         logger.error("Failed to obtain virtual printer CA certificate: %s", e)
         return JSONResponse(status_code=500, content={"detail": "Could not generate the CA certificate"})
-    installer = build_slicer_cert_installer(platform, info["pem"], info["fingerprint_sha256"])
+    query = select(VirtualPrinter).where(VirtualPrinter.enabled.is_(True))
+    if (scope_filter := printer_scope.where(VirtualPrinter.target_printer_id)) is not None:
+        query = query.where(scope_filter)
+    result = await db.execute(query.order_by(VirtualPrinter.position, VirtualPrinter.id))
+    printers: list[dict[str, str]] = []
+    for vp in result.scalars():
+        instance = virtual_printer_manager.get_instance(vp.id)
+        # Prefer the address advertised by the live instance, which can be
+        # different from the stored setting when Tailscale supplies it.
+        address = instance.remote_interface_ip if instance else vp.remote_interface_ip
+        bind_ip = instance.bind_ip if instance else vp.bind_ip
+        try:
+            ip = IPv4Address(address or bind_ip or "")
+        except ValueError:
+            continue
+        if ip.is_unspecified or ip.is_loopback:
+            continue
+        device = await _vp_to_dict(vp, db)
+        printers.append({"name": device["name"], "serial": device["serial"], "ip": str(ip), "model": device["model"]})
+    installer = build_slicer_cert_installer(platform, info["pem"], info["fingerprint_sha256"], printers)
     return {"filename": installer.filename, "content": installer.content}
 
 

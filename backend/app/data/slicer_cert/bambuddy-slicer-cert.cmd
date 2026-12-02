@@ -33,6 +33,8 @@ $InstallRoot = if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Bambuddy sl
 $InstallDir = if ($InstallRoot) { Join-Path $InstallRoot $Id } else { $null }
 $Arguments = " $env:BAMBUDDY_ARGS ".ToLowerInvariant()
 $Quiet = $Arguments.Contains(' /quiet ')
+$CertOnly = $Arguments.Contains(' /cert-only ')
+$PrinterData = '__BAMBUDDY_SETUP_PRINTERS__'
 $Uninstall = $Arguments.Contains(' /uninstall ')
 # Only for Bambuddy's own tests: look for printer.cer under these folders,
 # and do nothing that needs Windows (administrator rights, the task).
@@ -222,6 +224,115 @@ function Install-Task {
         -Description 'Adds the Bambuddy certificate to Bambu Studio and OrcaSlicer again after a slicer update.' -Force | Out-Null
 }
 
+function Register-VirtualPrinters {
+    if ($PrinterData -eq 'W10=' -or $CertOnly -or $Quiet -or $Uninstall -or $TestRoots) { return }
+    if ((Read-Host 'Add the listed Bambuddy virtual printers? [y/N]') -ne 'y') { return }
+
+    # Use dictionaries on Windows PowerShell 5.1 so the JSON round-trip keeps
+    # the slicer's settings as data, including keys that differ only by case.
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    $printers = $serializer.DeserializeObject([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PrinterData)))
+    $profiles = @()
+    foreach ($slicer in @(
+        @{ Folder = 'BambuStudio'; Process = 'bambu-studio'; Minimum = [version]'2.7.1' },
+        @{ Folder = 'OrcaSlicer'; Process = 'orca-slicer'; Minimum = [version]'2.3.0' }
+    )) {
+        if (Get-Process -Name $slicer.Process -ErrorAction SilentlyContinue) {
+            Write-Line "Close $($slicer.Folder) completely and rerun this script to add printers."
+            continue
+        }
+        $filename = "$($slicer.Folder).conf"
+        $path = Join-Path (Join-Path $env:APPDATA $slicer.Folder) $filename
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Test-Link $path)) { continue }
+        try {
+            $text = [IO.File]::ReadAllText($path)
+            $json = $text -replace '(?m)^# MD5 checksum [0-9a-fA-F]{32}\s*\z', ''
+            $config = $serializer.DeserializeObject($json)
+            $version = [regex]::Match([string]$config['app']['version'], '^\d+\.\d+\.\d+')
+            if (-not $version.Success -or [version]$version.Value -lt $slicer.Minimum) {
+                Write-Line "Open $($slicer.Folder) $($slicer.Minimum) or newer once, close it, then rerun setup."
+                continue
+            }
+            $key = if ($slicer.Folder -eq 'OrcaSlicer') { 'local_machines' } else { 'user_access_dev_ip' }
+            foreach ($section in @($key, 'user_access_code')) {
+                if (-not $config.ContainsKey($section)) { $config[$section] = @{} }
+            }
+            $profiles += @{ Path = $path; Config = $config; Key = $key; Dirty = $false; Process = $slicer.Process; Original = $text }
+        } catch {
+            Write-Line "Could not read $filename settings."
+        }
+    }
+    if ($profiles.Count -eq 0) {
+        Write-Line 'No compatible slicer settings found. Open the slicer once and close it before rerunning setup.'
+        return
+    }
+
+    foreach ($printer in $printers) {
+        $serial = $printer['serial']
+        $available = @($profiles | Where-Object {
+            $config = $_.Config
+            -not (@('local_machines', 'user_access_dev_ip', 'user_access_code', 'access_code') | Where-Object {
+                $config[$_] -is [Collections.IDictionary] -and $config[$_].ContainsKey($serial)
+            })
+        })
+        if ($available.Count -eq 0) { continue }
+        $name = $serializer.Serialize($printer['name'])
+        $secureCode = Read-Host "Access code for $name ($($printer['ip']), Enter to skip)" -AsSecureString
+        if (-not $secureCode.Length) { continue }
+        if ($secureCode.Length -ne 8) {
+            Write-Line 'Skipped. The access code must be 8 characters.'
+            continue
+        }
+        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureCode)
+        try {
+            $code = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+            foreach ($profile in $available) {
+                $profile.Config['user_access_code'][$serial] = $code
+                if ($profile.Key -eq 'local_machines') {
+                    $profile.Config[$profile.Key][$serial] = @{
+                        dev_name = $printer['name']; dev_ip = $printer['ip']; printer_type = $printer['model']
+                    }
+                } else {
+                    # Bambu Studio 2.7.1's Decode_DevIp accepts dotted IPv4 as-is.
+                    $profile.Config[$profile.Key][$serial] = $printer['ip']
+                }
+                $profile.Dirty = $true
+            }
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+        }
+    }
+
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($profile in ($profiles | Where-Object { $_.Dirty })) {
+        $path = $profile.Path
+        if ((Get-Process -Name $profile.Process -ErrorAction SilentlyContinue) -or
+            [IO.File]::ReadAllText($path) -cne $profile.Original) {
+            Write-Line "$path is in use or changed during setup. Close the slicer and rerun this script."
+            continue
+        }
+        $backup = "$path.before-bambuddy"
+        if (-not (Test-Path -LiteralPath $backup)) { [IO.File]::Copy($path, $backup) }
+        $json = $serializer.Serialize($profile.Config)
+        $md5 = [Security.Cryptography.MD5]::Create()
+        try {
+            $digest = [BitConverter]::ToString($md5.ComputeHash($utf8.GetBytes($json))).Replace('-', '')
+        } finally {
+            $md5.Dispose()
+        }
+        $tmp = "$path.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::WriteAllText($tmp, "$json`r`n# MD5 checksum $digest`r`n", $utf8)
+            [IO.File]::Replace($tmp, $path, [NullString]::Value)
+            Write-Line "Added printers to $([IO.Path]::GetFileName($path))."
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { [IO.File]::Delete($tmp) }
+        }
+    }
+}
+
 $script:Log = ''
 $exitCode = 0
 try {
@@ -229,6 +340,14 @@ try {
         Write-Host 'Bambuddy needs administrator rights to change the slicers. Please confirm the prompt.'
         $elevated = @{ FilePath = $env:BAMBUDDY_SELF; Verb = 'RunAs' }
         if ($env:BAMBUDDY_ARGS) { $elevated.ArgumentList = $env:BAMBUDDY_ARGS }
+        if (-not $Uninstall -and -not $Quiet -and -not $CertOnly -and $PrinterData -ne 'W10=') {
+            $elevated.ArgumentList = "$env:BAMBUDDY_ARGS /cert-only".Trim()
+            $result = Start-Process @elevated -Wait -PassThru
+            if ($result.ExitCode -eq 0) { Register-VirtualPrinters }
+            else { Write-Line 'Certificate installation failed. Rerun setup to try again.' }
+            Read-Host 'Press Enter to close' | Out-Null
+            exit $result.ExitCode
+        }
         Start-Process @elevated
         exit 0
     }
@@ -275,6 +394,7 @@ try {
                 foreach ($file in $elsewhere) { Write-Line "  $file" }
             }
         }
+        if ($exitCode -eq 0) { Register-VirtualPrinters }
     }
 } catch {
     Write-Line "Error: $($_.Exception.Message)"
@@ -286,7 +406,7 @@ if ($Quiet -and -not $TestRoots) {
         [IO.File]::WriteAllText((Join-Path $InstallDir 'last-run.log'), ((Get-Date).ToString('s') + "`r`n" + $script:Log))
     } catch { }
 }
-if (-not $Quiet -and -not $TestRoots) {
+if (-not $Quiet -and -not $TestRoots -and -not $CertOnly) {
     Read-Host 'Press Enter to close' | Out-Null
 }
 exit $exitCode

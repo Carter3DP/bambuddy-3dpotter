@@ -198,6 +198,10 @@ export function VirtualPrinterList() {
                 <p className="text-xs text-bambu-gray mt-1">
                   {t('virtualPrinter.caCert.installerHint', 'Download the script for Bambu Studio or OrcaSlicer. On Windows, double-click it and approve the prompt. On Linux or macOS, run it with Bash and repeat after a slicer update.')}
                 </p>
+                <p className="text-xs text-bambu-gray mt-1">
+                  Automatic printer setup requires Bambu Studio 2.7.1 or OrcaSlicer 2.3.0 or newer.
+                  Close the slicer before running setup. On Linux or macOS, automatic setup also requires Python 3.
+                </p>
                 {caCert && (
                   <p
                     className="text-[10px] text-bambu-gray font-mono mt-1 truncate"

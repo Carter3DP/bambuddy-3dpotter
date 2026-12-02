@@ -69,3 +69,5 @@ The configured trash folder may already contain files. Bambuddy stores each dele
 ## Virtual printer certificate installer
 
 In **Settings → Virtual Printer → Slicer certificate**, download the Windows or Linux / macOS script to add this Bambuddy instance’s certificate to Bambu Studio or OrcaSlicer. Run it on the slicer computer. Windows reapplies the certificate after updates via a scheduled task. On Linux and macOS, run the script again after a slicer update.
+
+The script can also add enabled virtual printers visible to the user. Automatic setup requires Bambu Studio 2.7.1 or newer, or OrcaSlicer 2.3.0 or newer. Open the slicer once, close it, then run the script and enter the access code for each printer you want to add. The download contains connection details and the certificate. Access codes are entered locally and saved in the slicer’s own settings. On Linux and macOS, automatic setup also requires Python 3.
