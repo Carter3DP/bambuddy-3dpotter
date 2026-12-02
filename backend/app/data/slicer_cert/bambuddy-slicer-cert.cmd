@@ -208,9 +208,14 @@ function Install-Task {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     if (Test-Link $InstallDir) { throw "$InstallDir contains a link" }
     $copy = Join-Path $InstallDir 'bambuddy-slicer-cert.cmd'
-    if ([IO.Path]::GetFullPath($env:BAMBUDDY_SELF) -ne [IO.Path]::GetFullPath($copy)) {
-        Copy-Item -LiteralPath $env:BAMBUDDY_SELF -Destination $copy -Force
-    }
+    # Program Files can be read by other users. Keep the scheduled copy
+    # certificate-only, including when replacing an existing installation.
+    if (Test-Link $copy) { throw "$copy contains a link" }
+    $source = [IO.File]::ReadAllText($env:BAMBUDDY_SELF)
+    $assignment = '$PrinterData = ' + "'$PrinterData'"
+    if (-not $source.Contains($assignment)) { throw 'Printer setup data not found in installer' }
+    $certificateOnly = $source.Replace($assignment, '$PrinterData = ''W10=''')
+    [IO.File]::WriteAllText($copy, $certificateOnly, (New-Object Text.UTF8Encoding($false)))
 
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"`"$copy`" /quiet`""
     $triggers = @(
@@ -278,30 +283,33 @@ function Register-VirtualPrinters {
             })
         })
         if ($available.Count -eq 0) { continue }
-        $name = $serializer.Serialize($printer['name'])
-        $secureCode = Read-Host "Access code for $name ($($printer['ip']), Enter to skip)" -AsSecureString
-        if (-not $secureCode.Length) { continue }
-        if ($secureCode.Length -ne 8) {
+        $code = $printer['access_code']
+        if (-not $code) {
+            $name = $serializer.Serialize($printer['name'])
+            $secureCode = Read-Host "Access code for $name ($($printer['ip']), Enter to skip)" -AsSecureString
+            if (-not $secureCode.Length) { continue }
+            $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureCode)
+            try {
+                $code = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+            } finally {
+                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+            }
+        }
+        if ($code.Length -ne 8) {
             Write-Line 'Skipped. The access code must be 8 characters.'
             continue
         }
-        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureCode)
-        try {
-            $code = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-            foreach ($profile in $available) {
-                $profile.Config['user_access_code'][$serial] = $code
-                if ($profile.Key -eq 'local_machines') {
-                    $profile.Config[$profile.Key][$serial] = @{
-                        dev_name = $printer['name']; dev_ip = $printer['ip']; printer_type = $printer['model']
-                    }
-                } else {
-                    # Bambu Studio 2.7.1's Decode_DevIp accepts dotted IPv4 as-is.
-                    $profile.Config[$profile.Key][$serial] = $printer['ip']
+        foreach ($profile in $available) {
+            $profile.Config['user_access_code'][$serial] = $code
+            if ($profile.Key -eq 'local_machines') {
+                $profile.Config[$profile.Key][$serial] = @{
+                    dev_name = $printer['name']; dev_ip = $printer['ip']; printer_type = $printer['model']
                 }
-                $profile.Dirty = $true
+            } else {
+                # Bambu Studio 2.7.1's Decode_DevIp accepts dotted IPv4 as-is.
+                $profile.Config[$profile.Key][$serial] = $printer['ip']
             }
-        } finally {
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+            $profile.Dirty = $true
         }
     }
 

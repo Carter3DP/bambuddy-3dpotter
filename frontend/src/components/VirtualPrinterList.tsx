@@ -201,6 +201,7 @@ export function VirtualPrinterList() {
                 <p className="text-xs text-bambu-gray mt-1">
                   Automatic printer setup requires Bambu Studio 2.7.1 or OrcaSlicer 2.3.0 or newer.
                   Close the slicer before running setup. On Linux or macOS, automatic setup also requires Python 3.
+                  The script fills in access codes you can export. Keep the downloaded file private.
                 </p>
                 {caCert && (
                   <p

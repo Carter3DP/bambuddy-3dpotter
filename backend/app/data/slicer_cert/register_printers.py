@@ -98,9 +98,11 @@ def main(encoded):
         ]
         if not available:
             continue
-        # JSON quoting keeps names with control characters readable at the prompt.
-        name = json.dumps(printer["name"], ensure_ascii=False)
-        code = getpass.getpass(f"Access code for {name} ({printer['ip']}, Enter to skip): ")
+        code = printer.get("access_code")
+        if not code:
+            # JSON quoting keeps names with control characters readable at the prompt.
+            name = json.dumps(printer["name"], ensure_ascii=False)
+            code = getpass.getpass(f"Access code for {name} ({printer['ip']}, Enter to skip): ")
         if not code:
             continue
         if len(code) != 8:

@@ -5,7 +5,9 @@ Bambu Studio and OrcaSlicer trust only the certificates in their own
 back. Settings -> Virtual Printer offers these scripts for download with this
 instance's CA written into them, so they need no API key and no connection to
 Bambuddy: one for Windows (a ``.cmd`` that elevates itself and installs a task
-that re-checks after updates) and one for Linux and macOS.
+that re-checks after updates) and one for Linux and macOS. The download
+also carries the visible virtual printer entries and any access codes the
+caller is allowed to export.
 """
 
 import json
