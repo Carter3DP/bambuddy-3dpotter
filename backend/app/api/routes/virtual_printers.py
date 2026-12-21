@@ -1,5 +1,6 @@
 import logging
 import os
+from ipaddress import IPv4Address
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -8,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.core.auth import RequestPrinterScope, RequirePermissionIfAuthEnabled
+from backend.app.core.auth import RequestPrinterScope, RequirePermissionIfAuthEnabled, is_auth_enabled
 from backend.app.core.database import get_db
 from backend.app.core.permissions import Permission
 from backend.app.core.printer_scope import PrinterScope
@@ -325,6 +326,80 @@ async def get_ca_certificate(
     except Exception as e:
         logger.error("Failed to obtain virtual printer CA certificate: %s", e)
         return JSONResponse(status_code=500, content={"detail": "Could not generate the CA certificate"})
+
+
+@router.get("/ca-certificate/installer/{platform}")
+async def get_ca_certificate_installer(
+    platform: str,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    user: User | None = RequirePermissionIfAuthEnabled(Permission.SETTINGS_READ),
+    printer_scope: PrinterScope = RequestPrinterScope,
+):
+    """Return a script that adds the CA and offers to add visible virtual printers.
+
+    ``platform`` is ``windows`` (a .cmd) or ``unix`` (a .sh for Linux and
+    macOS). The CA is written into the script, which then needs no access to
+    Bambuddy. Access codes are included only for callers authorized to
+    manage the virtual printer or its linked physical printer.
+    """
+    from backend.app.models.printer import Printer
+    from backend.app.models.virtual_printer import VP_MODE_PROXY, VirtualPrinter
+    from backend.app.services.virtual_printer import virtual_printer_manager
+    from backend.app.services.virtual_printer.slicer_cert_installer import (
+        INSTALLER_PLATFORMS,
+        build_slicer_cert_installer,
+    )
+
+    if platform not in INSTALLER_PLATFORMS:
+        return JSONResponse(status_code=404, content={"detail": f"Unknown platform '{platform}'"})
+    try:
+        info = virtual_printer_manager.get_ca_certificate_info()
+    except Exception as e:
+        logger.error("Failed to obtain virtual printer CA certificate: %s", e)
+        return JSONResponse(status_code=500, content={"detail": "Could not generate the CA certificate"})
+    query = select(VirtualPrinter).where(VirtualPrinter.enabled.is_(True))
+    if (scope_filter := printer_scope.where(VirtualPrinter.target_printer_id)) is not None:
+        query = query.where(scope_filter)
+    result = await db.execute(query.order_by(VirtualPrinter.position, VirtualPrinter.id))
+    # Read-only users and API keys can download the certificate, but they
+    # cannot export credentials that let a slicer bypass Bambuddy permissions.
+    auth_enabled = await is_auth_enabled(db)
+    can_export_standalone = not auth_enabled or (
+        user is not None and user.has_permission(Permission.SETTINGS_UPDATE.value)
+    )
+    can_export_linked = not auth_enabled or (user is not None and user.has_permission(Permission.PRINTERS_UPDATE.value))
+    printers: list[dict[str, str]] = []
+    for vp in result.scalars():
+        instance = virtual_printer_manager.get_instance(vp.id)
+        # Prefer the address advertised by the live instance, which can be
+        # different from the stored setting when Tailscale supplies it.
+        address = instance.remote_interface_ip if instance else vp.remote_interface_ip
+        bind_ip = instance.bind_ip if instance else vp.bind_ip
+        try:
+            ip = IPv4Address(address or bind_ip or "")
+        except ValueError:
+            continue
+        if ip.is_unspecified or ip.is_loopback:
+            continue
+        device = await _vp_to_dict(vp, db)
+        printer = {"name": device["name"], "serial": device["serial"], "ip": str(ip), "model": device["model"]}
+        code = None
+        if vp.target_printer_id is None:
+            if can_export_standalone and vp.mode != VP_MODE_PROXY:
+                code = vp.access_code
+        elif can_export_linked:
+            if vp.mode == VP_MODE_PROXY:
+                # The proxy passes slicer authentication through to the physical printer.
+                code = await db.scalar(select(Printer.access_code).where(Printer.id == vp.target_printer_id))
+            else:
+                code = instance.access_code if instance else vp.access_code
+        if code and len(code) == 8:
+            printer["access_code"] = code
+        printers.append(printer)
+    installer = build_slicer_cert_installer(platform, info["pem"], info["fingerprint_sha256"], printers)
+    return JSONResponse(
+        {"filename": installer.filename, "content": installer.content}, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @router.get("/{vp_id}/diagnostic", response_model=VPDiagnosticResult)
